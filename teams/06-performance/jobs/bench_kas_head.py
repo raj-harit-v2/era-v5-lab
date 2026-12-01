@@ -16,6 +16,13 @@ Arms (lab code, unchanged):
   gather_cap    today's head + the softcapped CE (torch), the gather baseline with the fused kernel's maths
   kas_v1, ...   a fused KAS head + softcapped CE (kernels/kas_head/<version>.py), registered only when that package
                 exists
+  fold_mtp3_shared   main head + 3 MTP heads (V4: one output head for NTP and every MTP depth): the fold built ONCE
+                     per forward and reused by the 4 cached-gradient CE calls (mtp_table_share=Y, K3)
+  fold_mtp3_perhead  the same 4 CE calls, the fold built once per call (4 builds; mtp_table_share=N)
+  dense_mtp3         the dense head with the same 4 CE calls: the floor for the two MTP arms
+  The MTP arms run only when asked (--mtp, or by name in --arms). Their loss is the plain sum of the 4 mean CEs (V4 weights MTP by 0.3; the weights do not change the cost).
+  Each depth has its own seeded hidden states and targets; dh_rel is the main head's. Their "x dense" is against
+  dense_mtp3, and their exactness against the fp32 gather head summed over the same 4 (h, y) pairs.
 New arms register in ARMS (one builder each).
 
 Exactness: the reference is the fp32 gather head with plain chunked CE, no autocast (TSAI: "of the fp32 head"); arms
@@ -35,6 +42,8 @@ Vocabulary dropout is off (tok_dropout = 0) so every arm sees the same logits; c
 
   cd teams/06-performance
   PYTHONPATH=. python jobs/bench_kas_head.py --widths 768,4096 --runs 2 --profile --out results/kas_head/a100.json
+  PYTHONPATH=. python jobs/bench_kas_head.py --widths 768,4096 --runs 2 --arms dense_cached,fold_cached --mtp \
+      --out results/kas_head/a100_mtp.json                                  # K3: fold shared by main + 3 MTP heads
 """
 from __future__ import annotations
 
@@ -103,6 +112,17 @@ class Ctx:
         self.h = (torch.randn(n, d, generator=g)).to(device).requires_grad_(True)
         self.y = torch.randint(0, self.head.out_features, (n,), generator=g).to(device)
         self._dense = None
+        self._mtp = None
+        self.seed = seed
+
+    def mtp(self, depths):
+        """[(h, y)] for the MTP heads (depth 1..depths): own seeded hidden states and targets, built once."""
+        if self._mtp is None or len(self._mtp) != depths:
+            g = torch.Generator().manual_seed(self.seed + 1)
+            self._mtp = [(torch.randn(self.n, self.d, generator=g).to(self.device).requires_grad_(True),
+                          torch.randint(0, self.head.out_features, (self.n,), generator=g).to(self.device))
+                         for _ in range(depths)]
+        return self._mtp
 
     def dense(self):
         if self._dense is None:
@@ -217,6 +237,62 @@ def _arm_kas(version):
     return build
 
 
+MTP_DEPTHS = 3                     # V4: main head + 3 MTP heads
+
+
+class FoldCount:
+    """Counts fold builds; the MTP arms report builds per forward (1 shared, 4 per head)."""
+    def __init__(self):
+        self.n = 0
+
+    def __call__(self, head):
+        self.n += 1
+        return _fold_fp32(head)
+
+
+def _arm_fold_mtp(shared):
+    def build(ctx, args):
+        head, fold, mtp = ctx.head, FoldCount(), ctx.mtp(MTP_DEPTHS)
+
+        def fn(h, y):
+            pairs = [(h, y)] + mtp
+            if shared:
+                W, b = fold(head)
+                return sum(linear_cross_entropy_fused(hk, W, yk, bias=b, chunks=args.ce_chunks,
+                                                      ignore_index=IGNORE_INDEX) for hk, yk in pairs)
+            total = 0
+            for hk, yk in pairs:
+                W, b = fold(head)
+                total = total + linear_cross_entropy_fused(hk, W, yk, bias=b, chunks=args.ce_chunks,
+                                                           ignore_index=IGNORE_INDEX)
+            return total
+        fn.fold_count = fold
+        return fn, {k: getattr(head, k) for k in HEAD_PARAMS}, True
+    return build
+
+
+def arm_dense_mtp3(ctx, args):
+    (W, b), mtp = ctx.dense(), ctx.mtp(MTP_DEPTHS)
+    fn = lambda h, y: sum(linear_cross_entropy_fused(hk, W, yk, bias=b, chunks=args.ce_chunks,  # noqa: E731
+                                                     ignore_index=IGNORE_INDEX) for hk, yk in [(h, y)] + mtp)
+    return fn, {"W": W, "b": b}, True
+
+
+def reference_mtp(ctx, args, cap):
+    """The fp32 gather reference summed over the main head and the MTP heads' (h, y) pairs."""
+    head, mtp = ctx.head, ctx.mtp(MTP_DEPTHS)
+    fn = lambda h, y: sum(reference_ce(head, hk, yk, softcap=cap, chunks=args.ce_chunks)  # noqa: E731
+                          for hk, yk in [(h, y)] + mtp)
+    return fwd_bwd(ctx, fn, {k: getattr(head, k) for k in HEAD_PARAMS}, autocast=False)
+
+
+def fold_builds(ctx, fn, params, autocast):
+    """Fold builds in one forward + backward of an MTP arm."""
+    fn.fold_count.n = 0
+    fwd_bwd(ctx, fn, params, autocast)
+    return fn.fold_count.n
+
+
 ARMS = {
     "gather": arm_gather,
     "fold_cached": arm_fold_cached,
@@ -227,10 +303,16 @@ ARMS = {
     "dense_cce": _arm_dense_official("cce"),
     "gather_cap": arm_gather_cap,
     **{f"kas_{v}": _arm_kas(v) for v in KAS_VERSIONS},
+    "fold_mtp3_shared": _arm_fold_mtp(shared=True),
+    "fold_mtp3_perhead": _arm_fold_mtp(shared=False),
+    "dense_mtp3": arm_dense_mtp3,
 }
 # arms whose parameters are the KAS head's (grad_rel per parameter) and arms with the softcapped CE (their reference
 # is the softcapped fp32 gather head; the others compare with the uncapped one)
-KAS_ARMS = {"gather", "fold_cached", "fold_liger", "fold_cce", "gather_cap"} | {f"kas_{v}" for v in KAS_VERSIONS}
+KAS_ARMS = {"gather", "fold_cached", "fold_liger", "fold_cce", "gather_cap", "fold_mtp3_shared",
+            "fold_mtp3_perhead"} | {f"kas_{v}" for v in KAS_VERSIONS}
+MTP_ARMS = {"fold_mtp3_shared", "fold_mtp3_perhead", "dense_mtp3"}   # loss over main + MTP_DEPTHS heads
+MTP_SHARE = {"fold_mtp3_shared": "Y", "fold_mtp3_perhead": "N"}
 CAP_ARMS = {"gather_cap"} | {f"kas_{v}" for v in KAS_VERSIONS}
 
 
@@ -238,6 +320,8 @@ CAP_ARMS = {"gather_cap"} | {f"kas_{v}" for v in KAS_VERSIONS}
 
 def _zero(ctx, params):
     ctx.h.grad = None
+    for hk, _ in (ctx._mtp or ()):
+        hk.grad = None
     for p in params.values():
         p.grad = None
 
@@ -335,32 +419,37 @@ def fmt(x, spec):
 
 
 def markdown(rows, e, args):
-    floor = {}
+    floor = {}                         # (d, MTP arm or not) -> median ms of its dense floor
     for r in rows:
-        if r["arm"] == "dense_cached" and "ms" in r:
-            floor.setdefault(r["d"], []).append(r["ms"])
-    floor = {d: sorted(v)[len(v) // 2] for d, v in floor.items()}
+        if r["arm"] in ("dense_cached", "dense_mtp3") and "ms" in r:
+            floor.setdefault((r["d"], r["arm"] == "dense_mtp3"), []).append(r["ms"])
+    floor = {k: sorted(v)[len(v) // 2] for k, v in floor.items()}
     out = [f"GPU {e['gpu']}, torch {e['torch']}, triton {e['triton']}, CUDA {e['cuda']}, commit {e['git_sha'][:8]}"
            f"{' (dirty)' if e['git_dirty'] else ''}. N {args.tokens}, V 131,072, median of {args.iters}, "
            f"{args.runs} runs. Gates: CE diff <= 1e-4, grad rel <= 3e-2.", "",
            "| impl | cap | d | run | fwd ms | bwd ms | fwd+bwd ms | x dense | TSAI x dense | peak GiB | extra GiB "
-           "| max CE diff | grad rel | dh rel | det |",
-           "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+           "| max CE diff | grad rel | dh rel | det | mtp_table_share | fold builds |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         if "error" in r:
             out.append(f"| {r['arm']} | {r.get('softcap') or '-'} | {r['d']} | {r['run']} | error: {r['error'][:80]} "
-                       "|||||||||||")
+                       "|||||||||||||")
             continue
-        ratio = r["ms"] / floor[r["d"]] if r["d"] in floor else None
+        fk = (r["d"], r["arm"] in MTP_ARMS)
+        ratio = r["ms"] / floor[fk] if fk in floor else None
         t = TSAI.get("tsai_fused_bf16" if r["arm"].startswith("kas_") else r["arm"])
         td = TSAI["dense_cached"][0 if r["d"] == 768 else 1] if r["d"] in (768, 4096) else None
         tr = (t[0 if r["d"] == 768 else 1] / td) if (t and td) else None
         out.append(f"| {r['arm']} | {r.get('softcap') or '-'} | {r['d']} | {r['run']} | {r['fwd_ms']:.1f} | {r['bwd_ms']:.1f} | {r['ms']:.1f} "
                    f"| {fmt(ratio, '.3f')} | {fmt(tr, '.3f')} | {r['peak_GiB']:.2f} | {r['extra_GiB']:.2f} "
                    f"| {fmt(r.get('ce_diff'), '.1e')} | {fmt(r.get('grad_rel'), '.1e')} | {fmt(r.get('dh_rel'), '.1e')} "
-                   f"| {'Y' if r.get('det') else 'N' if 'det' in r else '-'} |")
+                   f"| {'Y' if r.get('det') else 'N' if 'det' in r else '-'} | {MTP_SHARE.get(r['arm'], '-')} "
+                   f"| {r.get('fold_builds', '-')} |")
     out += ["", "TSAI target (their GPU): fused bf16 = 0.627x dense at d 768 (79/126), 0.218x at d 4096 (100/458), "
             "peak 1.43 GiB at d 4096. Beat these ratios."]
+    if any(r["arm"] in MTP_ARMS for r in rows):
+        out += ["", f"MTP arms: main + {MTP_DEPTHS} MTP heads, loss = sum of the 4 mean CEs; their x dense is against "
+                "dense_mtp3 and their CE diff / grad rel against the fp32 gather head over the same 4 (h, y) pairs."]
     return "\n".join(out)
 
 
@@ -368,7 +457,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--widths", default="768,4096")
     ap.add_argument("--tokens", type=int, default=8192)
-    ap.add_argument("--arms", default=",".join(ARMS))
+    ap.add_argument("--arms", default=",".join(a for a in ARMS if a not in MTP_ARMS),
+                    help="default: every arm except the MTP ones; add them with "
+                         "--arms fold_mtp3_shared,fold_mtp3_perhead,dense_mtp3 (or --mtp)")
+    ap.add_argument("--mtp", action="store_true", help="also run the three MTP arms (K3, mtp_table_share)")
     ap.add_argument("--iters", type=int, default=20)
     ap.add_argument("--warmup", type=int, default=5)
     ap.add_argument("--runs", type=int, default=2)
@@ -384,6 +476,8 @@ def main():
     if not torch.cuda.is_available():
         sys.exit("CUDA GPU required")
     arms = [a for a in args.arms.split(",") if a]
+    if args.mtp:
+        arms += [a for a in ARMS if a in MTP_ARMS and a not in arms]
     unknown = set(arms) - set(ARMS)
     if unknown:
         sys.exit(f"unknown arms {sorted(unknown)}; known {list(ARMS)}")
@@ -397,9 +491,12 @@ def main():
         ctx = Ctx(rows_t, lengths, d, args.tokens, args.seed, "cuda")
         refs = {}
         if not args.no_exact:
-            for cap in {args.softcap if a in CAP_ARMS else None for a in arms}:
-                refs[cap] = reference(ctx, args, cap)
-                log.append(f"d={d} reference (softcap {cap}) loss {float(refs[cap][0]):.6f}")
+            for cap, mtp in {(args.softcap if a in CAP_ARMS else None, a in MTP_ARMS) for a in arms}:
+                refs[cap, mtp] = (reference_mtp if mtp else reference)(ctx, args, cap)
+                log.append(f"d={d} reference (softcap {cap}{', main + 3 MTP heads' if mtp else ''}) "
+                           f"loss {float(refs[cap, mtp][0]):.6f}")
+            ctx._mtp = None            # MTP inputs only while an MTP arm runs (rebuilt from the seed), so the other
+                                       # arms' absolute peak is unchanged
         for run in range(1, args.runs + 1):
             for name in arms:
                 cap = args.softcap if name in CAP_ARMS else None
@@ -408,7 +505,9 @@ def main():
                 try:
                     fn, params, autocast = ARMS[name](ctx, args)
                     if refs and run == 1:
-                        row.update(exactness(ctx, name, fn, params, autocast, refs[cap]))
+                        row.update(exactness(ctx, name, fn, params, autocast, refs[cap, name in MTP_ARMS]))
+                    if name in MTP_SHARE and run == 1:
+                        row["fold_builds"] = fold_builds(ctx, fn, params, autocast)
                     row.update(timing(ctx, fn, params, autocast, args.iters, args.warmup))
                     if args.profile and run == 1:
                         log += [f"==== profile {name} d={d}", profile(ctx, fn, params, autocast)]
@@ -422,6 +521,8 @@ def main():
                 del fn, params
                 if name.startswith("dense"):
                     ctx._dense = None
+                if name in MTP_ARMS:
+                    ctx._mtp = None
                 gc.collect()
                 torch.cuda.empty_cache()
                 results.append(row)
@@ -433,7 +534,7 @@ def main():
         first = {(r["arm"], r["d"]): r for r in results if r["run"] == 1 and r["d"] == d}
         for r in results:
             if r["d"] == d and r["run"] > 1 and "error" not in r:
-                for k in ("ce_diff", "grad_rel", "dh_rel", "det"):
+                for k in ("ce_diff", "grad_rel", "dh_rel", "det", "fold_builds"):
                     if k in first.get((r["arm"], d), {}):
                         r[k] = first[(r["arm"], d)][k]
         del ctx
