@@ -360,12 +360,8 @@ class GPT(nn.Module):
             else:
                 nn.init.normal_(self.head.weight, mean=0.0, std=0.02)
         if cfg.mtp:
-            # kas_fold: MTP reuses the same KAS fold (Admin 30 Nov); no second dense head.
-            if cfg.head_mode == "kas_v2" and cfg.kas_fold:
-                self.mtp_head = None
-            else:
-                self.mtp_head = nn.Linear(d, cfg.padded_vocab_size, bias=False)
-                nn.init.normal_(self.mtp_head.weight, mean=0.0, std=0.02)
+            self.mtp_head = nn.Linear(d, cfg.padded_vocab_size, bias=False)
+            nn.init.normal_(self.mtp_head.weight, mean=0.0, std=0.02)
         if cfg.vocab_pad_mode == "mask" and cfg.padded_vocab_size != cfg.vocab_size:
             pad_bias = torch.zeros(cfg.padded_vocab_size)         # 0 on real ids, -inf on padding: exp(-inf) = 0
             pad_bias[cfg.vocab_size:] = float("-inf")
@@ -400,8 +396,6 @@ class GPT(nn.Module):
         with region("head+loss", 2):
             with region("head+loss.ln_f", 3):
                 x = self.ln_f(x)
-            if targets is not None and self.cfg.head_mode == "kas_v2" and self.cfg.kas_fold:
-                return None, self._kas_fold_ntp_mtp(x, targets)
             if targets is not None and self.cfg.ce_impl in MEMORY_BOUNDED_CE_IMPLS:
                 loss = self._head_ce(self.head, x.reshape(B * T, -1), targets.reshape(B * T))
                 return None, self._add_mtp(loss, x, targets)
@@ -448,49 +442,6 @@ class GPT(nn.Module):
                 x = x + self.pos(torch.arange(idx.shape[1], device=idx.device))
         return x
 
-    def _kas_fold_ntp_mtp(self, x, targets):
-        """Fold KAS once; NTP (+ MTP if on) share the same W_fold. Related: #1069 / #1070."""
-        from models.kas_fold_opts import fold_once, linear_ce_from_fold, ce_chunk_v
-        B, T, _ = x.shape
-        y_ntp = targets.reshape(B * T)
-        h_ntp = x.reshape(B * T, -1)
-        keep = None
-        if self.cfg.kas_fold_chunk_v > 0:
-            ntp = ce_chunk_v(
-                self.head, h_ntp, y_ntp, keep,
-                v_chunk=self.cfg.kas_fold_chunk_v, ignore_index=IGNORE_INDEX,
-                dtype=self.cfg.kas_fold_dtype,
-            )
-            W, b = None, None
-            mtp_reuse = "Y"
-        else:
-            W, b = fold_once(self.head, keep, dtype=self.cfg.kas_fold_dtype)
-            ntp = linear_ce_from_fold(
-                h_ntp, W, b, y_ntp, ignore_index=IGNORE_INDEX, chunks=self.cfg.ce_chunks,
-            )
-            mtp_reuse = "Y"
-        if not self.cfg.mtp:
-            self.loss_parts = {"ntp": ntp.detach(), "mtp_reuse": mtp_reuse}
-            return ntp
-        with region("head+loss.mtp", 3):
-            ym = targets[:, 1:]
-            if _DOC_IDS is not None:
-                d = _DOC_IDS.to(ym.device)
-                ym = ym.masked_fill(d[:, 1:] != d[:, :-1], IGNORE_INDEX)
-            xm, ym = x[:, :-1].reshape(-1, x.shape[-1]), ym.reshape(-1)
-            if W is None:
-                mtp = ce_chunk_v(
-                    self.head, xm, ym, keep,
-                    v_chunk=self.cfg.kas_fold_chunk_v, ignore_index=IGNORE_INDEX,
-                    dtype=self.cfg.kas_fold_dtype,
-                )
-            else:
-                mtp = linear_ce_from_fold(
-                    xm, W, b, ym, ignore_index=IGNORE_INDEX, chunks=self.cfg.ce_chunks,
-                )
-        self.loss_parts = {"ntp": ntp.detach(), "mtp": mtp.detach(), "mtp_reuse": mtp_reuse}
-        return ntp + mtp
-
     def _add_mtp(self, ntp, x, targets):
         """ntp + the t+2 loss of mtp_head (cfg.mtp); ntp unchanged otherwise. x: ln_f output [B, T, d]."""
         if not self.cfg.mtp:
@@ -506,7 +457,7 @@ class GPT(nn.Module):
                 mtp = self._head_ce(self.mtp_head, xm, ym)
             else:
                 mtp = F.cross_entropy(self._ce_input(self._head_out(self.mtp_head, xm)), ym, ignore_index=IGNORE_INDEX)
-        self.loss_parts = {"ntp": ntp.detach(), "mtp": mtp.detach(), "mtp_reuse": "N"}
+        self.loss_parts = {"ntp": ntp.detach(), "mtp": mtp.detach()}
         return ntp + mtp
 
     def _chunked_ce(self, head, x, y):
@@ -522,12 +473,8 @@ class GPT(nn.Module):
     def _head_ce(self, head, x, y):
         """Mean CE of head(x) by the memory-bounded cfg.ce_impl; chunked when it is none of the fused ones.
         The fused kernels take the first vocab_size rows of the weight, so padding rows stay out of the softmax."""
-        if head is self.head and self.cfg.head_mode == "kas_v2" and not self.cfg.kas_fold:
+        if head is self.head and self.cfg.head_mode == "kas_v2":   # config allows only chunked: no [V, d] weight
             return self._chunked_ce(head, x, y)
-        if head is self.head and self.cfg.head_mode == "kas_v2" and self.cfg.kas_fold:
-            from models.kas_fold_opts import fold_once, linear_ce_from_fold
-            W, b = fold_once(self.head, dtype=self.cfg.kas_fold_dtype)
-            return linear_ce_from_fold(x, W, b, y, ignore_index=IGNORE_INDEX, chunks=self.cfg.ce_chunks)
         V = self.cfg.vocab_size
         weight = head.weight if head.weight.shape[0] == V else head.weight[:V]
         bias = head.bias if head.bias is None or head.bias.shape[0] == V else head.bias[:V]   # heads are bias=False today

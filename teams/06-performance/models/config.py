@@ -17,8 +17,7 @@ import yaml
 
 MOE_KEYS = {"num_experts", "top_k", "num_shared", "bias_gamma", "dispatch", "ffn_hidden", "router_impl"}   # SparseMoE keyword arguments
 HEAD_MODES = ("dense", "kas_v2")
-KAS_CE_IMPLS = ("torch", "chunked", "fused", "triton_liger", "triton_cce", "fused_triton")
-KAS_FOLD_DTYPES = ("fp32", "bf16")
+KAS_CE_IMPLS = ("torch", "chunked")
 CE_IMPLS = ("torch", "chunked", "fused", "triton_liger", "triton_cce", "fused_triton")
 ATTN_IMPLS = ("sdpa", "eager", "triton")
 ACTIVATIONS = ("gelu", "swiglu")
@@ -79,9 +78,6 @@ class ModelConfig:
                                      # reversible=True is not supported yet (full run tracked in issue #856).
     kas_prior: bool = True           # kas_v2: initialize head.unigram from Team 3's p1536 counts (Team 5's default);
                                      # False leaves it at zero (tests with a small byte table)
-    kas_fold: bool = False           # Lab-5 Admin speed path: fold KAS head once per forward (#1069/#1070), enable fused CE
-    kas_fold_dtype: str = "fp32"     # fp32 | bf16 — W_fold storage; matmul accumulates in fp32
-    kas_fold_chunk_v: int = 0        # 0 = full W_fold; >0 = V-chunked logits path (memory experiment)
 
     def __post_init__(self):
         assert self.embedding in ("table", "ke1", "ke2"), f"embedding={self.embedding!r}"
@@ -94,16 +90,8 @@ class ModelConfig:
         if self.head_mode == "kas_v2":
             assert self.tie_embeddings is not True, "head_mode=kas_v2 has no [V, d] weight to tie"
             assert self.vocab_pad_multiple == 1, "head_mode=kas_v2 returns exactly vocab_size logits (no padding)"
-            if self.kas_fold:
-                assert self.kas_fold_dtype in KAS_FOLD_DTYPES, (
-                    f"kas_fold_dtype={self.kas_fold_dtype!r} not in {KAS_FOLD_DTYPES}")
-                assert type(self.kas_fold_chunk_v) is int and self.kas_fold_chunk_v >= 0, (
-                    f"kas_fold_chunk_v={self.kas_fold_chunk_v!r} must be an int >= 0")
-                assert self.ce_impl in CE_IMPLS, f"ce_impl={self.ce_impl!r} not in {CE_IMPLS}"
-            else:
-                assert self.ce_impl in ("torch", "chunked"), (
-                    f"head_mode=kas_v2 without kas_fold needs ce_impl torch|chunked (got {self.ce_impl!r}); "
-                    "set model.kas_fold=true for fused/liger on a folded W")
+            assert self.ce_impl in KAS_CE_IMPLS, (
+                f"head_mode=kas_v2 needs ce_impl in {KAS_CE_IMPLS}: the fused losses read head.weight")
             assert not self.reversible, (
                 "head_mode=kas_v2 with reversible=True is not supported yet (issue #856 is open for a full run)")
         assert self.ffn in ("mlp", "moe"), f"ffn={self.ffn!r}"

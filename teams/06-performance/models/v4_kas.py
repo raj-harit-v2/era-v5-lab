@@ -131,14 +131,12 @@ class V4KAS(nn.Module):
     """V4 Model1B body + an output head (kas_v2 or V4's dense lm_head). forward(ids) -> (None, loss, parts)."""
 
     def __init__(self, *, head: str = "kas_v2", shape: dict | None = None, vocab_size: int = 131072,
-                 kas_prior: bool = True, ce_chunks: int = 8, v4_root: Path | None = None, head_bytes=None,
-                 kas_fold: bool = False, kas_fold_dtype: str = "fp32"):
+                 kas_prior: bool = True, ce_chunks: int = 8, v4_root: Path | None = None, head_bytes=None):
         super().__init__()
         if head not in HEADS:
             raise ValueError(f"head={head!r} not in {HEADS}")
         Model1B, ModelConfig, self.provenance = import_model1b(v4_root)
         self.head_mode, self.ce_chunks, self.vocab_size = head, ce_chunks, vocab_size
-        self.kas_fold, self.kas_fold_dtype = kas_fold, kas_fold_dtype
         self.v4_cfg = v4_config(ModelConfig, vocab_size, shape or {})
         self.body = Model1B(self.v4_cfg, embedding_type="standard")
         d = self.v4_cfg.hidden_size
@@ -153,7 +151,6 @@ class V4KAS(nn.Module):
             self.body.lm_head = None        # V4's forward(return_hidden=True) never reads it; no unused [V, d] weight
         else:
             self.head = self.body.lm_head
-            self.kas_fold = False
 
     def body_to(self, dtype):
         """Cast the V4 body to dtype, as DeepSpeed bf16 does (the dense control's lm_head is part of the body).
@@ -182,21 +179,13 @@ class V4KAS(nn.Module):
         x, y_ntp, y_mtp = ids[:, :-2].contiguous(), ids[:, 1:-1].contiguous(), ids[:, 2:].contiguous()
         h_ntp, h_mtp, aux = self.body(x, next_token_ids=y_ntp, attention_mask=None, return_loss=True,
                                       return_memory=False, prev_memory_stream=None, return_hidden=True)
-        if self.kas_fold and self.head_mode == "kas_v2":
-            from models.kas_fold_opts import mtp_reuse_losses
-            loss, parts = mtp_reuse_losses(
-                self.head, h_ntp, y_ntp, h_mtp, y_mtp,
-                dtype=self.kas_fold_dtype, chunks=self.ce_chunks, mtp_weight=MTP_WEIGHT,
-                ignore_index=IGNORE_INDEX,
-            )
-        else:
-            loss_ntp = self._ce(h_ntp, y_ntp)
-            loss = loss_ntp
-            parts = {"loss_ntp": loss_ntp.detach(), "mtp_reuse": "N"}
-            if h_mtp is not None:
-                loss_mtp = self._ce(h_mtp, y_mtp)
-                loss = loss + MTP_WEIGHT * loss_mtp
-                parts["loss_mtp"] = loss_mtp.detach()
+        loss_ntp = self._ce(h_ntp, y_ntp)
+        loss = loss_ntp
+        parts = {"loss_ntp": loss_ntp.detach()}
+        if h_mtp is not None:
+            loss_mtp = self._ce(h_mtp, y_mtp)
+            loss = loss + MTP_WEIGHT * loss_mtp
+            parts["loss_mtp"] = loss_mtp.detach()
         if aux is not None and aux.numel() > 0:
             aux_term = (aux if aux.numel() == 1 else aux.mean()).squeeze().float()
             loss = loss + aux_term

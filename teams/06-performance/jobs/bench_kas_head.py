@@ -20,8 +20,6 @@ Arms (lab code, unchanged):
                      per forward and reused by the 4 cached-gradient CE calls (mtp_table_share=Y, K3)
   fold_mtp3_perhead  the same 4 CE calls, the fold built once per call (4 builds; mtp_table_share=N)
   dense_mtp3         the dense head with the same 4 CE calls: the floor for the two MTP arms
-  fold_bf16          fold once with bf16 W (models/kas_fold_opts); CE via cached-gradient on W.float() (fp32 accum)
-  fold_chunk_v       V-chunked fold logits CE (kas_fold_opts.ce_chunk_v); memory experiment vs full W_fold
   The MTP arms run only when asked (--mtp, or by name in --arms). Their loss is the plain sum of the 4 mean CEs (V4 weights MTP by 0.3; the weights do not change the cost).
   Each depth has its own seeded hidden states and targets; dh_rel is the main head's. Their "x dense" is against
   dense_mtp3, and their exactness against the fp32 gather head summed over the same 4 (h, y) pairs.
@@ -183,29 +181,6 @@ def arm_fold_cached(ctx, args):
     return fn, {k: getattr(head, k) for k in HEAD_PARAMS}, True
 
 
-def arm_fold_bf16(ctx, args):
-    """Fold once as bf16 W; CE on fp32 view (Admin bf16 W_fold + fp32 accumulation). Related: #1069 / #1070."""
-    from models.kas_fold_opts import fold_once
-    head = ctx.head
-
-    def fn(h, y):
-        W, b = fold_once(head, dtype="bf16")
-        return linear_cross_entropy_fused(
-            h, W.float(), y, bias=b, chunks=args.ce_chunks, ignore_index=IGNORE_INDEX)
-    return fn, {k: getattr(head, k) for k in HEAD_PARAMS}, True
-
-
-def arm_fold_chunk_v(ctx, args):
-    """V-chunked fold CE (peak experiment). Related: #1069 / #1070."""
-    from models.kas_fold_opts import ce_chunk_v
-    head = ctx.head
-    v_chunk = max(1, int(getattr(args, "v_chunk", 8192) or 8192))
-
-    def fn(h, y):
-        return ce_chunk_v(head, h, y, v_chunk=v_chunk, ignore_index=IGNORE_INDEX, dtype="fp32")
-    return fn, {k: getattr(head, k) for k in HEAD_PARAMS}, True
-
-
 def _official(name):
     if name == "liger":
         from kernels.triton_liger import linear_cross_entropy_liger as f
@@ -321,8 +296,6 @@ def fold_builds(ctx, fn, params, autocast):
 ARMS = {
     "gather": arm_gather,
     "fold_cached": arm_fold_cached,
-    "fold_bf16": arm_fold_bf16,
-    "fold_chunk_v": arm_fold_chunk_v,
     "fold_liger": _arm_fold_official("liger"),
     "fold_cce": _arm_fold_official("cce"),
     "dense_cached": arm_dense_cached,
@@ -336,14 +309,18 @@ ARMS = {
 }
 # arms whose parameters are the KAS head's (grad_rel per parameter) and arms with the softcapped CE (their reference
 # is the softcapped fp32 gather head; the others compare with the uncapped one)
-KAS_ARMS = {"gather", "fold_cached", "fold_bf16", "fold_chunk_v", "fold_liger", "fold_cce", "gather_cap",
+KAS_ARMS = {"gather", "fold_cached", "fold_liger", "fold_cce", "gather_cap",
             "fold_mtp3_shared", "fold_mtp3_perhead"} | {f"kas_{v}" for v in KAS_VERSIONS}
 MTP_ARMS = {"fold_mtp3_shared", "fold_mtp3_perhead", "dense_mtp3"}   # loss over main + MTP_DEPTHS heads
 MTP_SHARE = {"fold_mtp3_shared": "Y", "fold_mtp3_perhead": "N"}
 CAP_ARMS = {"gather_cap"} | {f"kas_{v}" for v in KAS_VERSIONS}
-# TSAI fused bar (their GPU ms); vs_tsai_x = our_ms / TSAI_FUSED_MS[d]
-TSAI_FUSED_MS = {768: 79.0, 4096: 100.0}
+# TSAI published peak at d4096 (their GPU); peak/1.43 is informational only
 TSAI_PEAK_GIB_D4096 = 1.43
+# TSAI x dense on *their* table (fused / dense); vs_tsai_x = our_vs_dense_x / this (same-GPU our side)
+TSAI_X_DENSE = {
+    768: TSAI["tsai_fused_bf16"][0] / TSAI["dense_cached"][0],
+    4096: TSAI["tsai_fused_bf16"][1] / TSAI["dense_cached"][1],
+}
 
 
 # ------------------------------------------------------------------------------ measurement
@@ -449,16 +426,15 @@ def fmt(x, spec):
 
 
 def _enrich_row(r):
-    """Ponytail auto-md fields (CODE-4): vs_tsai_x, deterministic_bwd, mtp_table_share, atomic_scatter_ms."""
+    """Ponytail auto-md: vs_tsai_x = our_vs_dense_x / TSAI_x_dense (not our_ms / TSAI ms)."""
     if "error" in r or "ms" not in r:
         return r
     d = r.get("d")
-    bar = TSAI_FUSED_MS.get(d)
-    r["vs_tsai_x"] = (r["ms"] / bar) if bar else None          # <1.0 beats TSAI fused on this GPU
-    r["vs_dense_x"] = r.get("vs_dense_x")                      # filled in markdown from same-GPU floor
+    vd = r.get("vs_dense_x")
+    tx = TSAI_X_DENSE.get(d)
+    r["vs_tsai_x"] = (vd / tx) if (vd is not None and tx) else None
     r["deterministic_bwd"] = ("Y" if r.get("det") else "N") if "det" in r else None
     r["mtp_table_share"] = MTP_SHARE.get(r["arm"])
-    r.setdefault("atomic_scatter_ms", None)                    # filled when a fused kernel reports it
     if d == 4096 and "peak_GiB" in r:
         r["peak_vs_tsai_gib"] = r["peak_GiB"] / TSAI_PEAK_GIB_D4096
     return r
@@ -478,20 +454,19 @@ def markdown(rows, e, args):
     out = [f"GPU {e['gpu']}, torch {e['torch']}, triton {e['triton']}, CUDA {e['cuda']}, commit {e['git_sha'][:8]}"
            f"{' (dirty)' if e['git_dirty'] else ''}. N {args.tokens}, V 131,072, median of {args.iters}, "
            f"{args.runs} runs. Gates: CE diff <= 1e-4, grad rel <= 3e-2. "
-           f"vs_tsai_x = our_ms / {{{', '.join(f'{d}:{ms}' for d, ms in TSAI_FUSED_MS.items())}}} (TSAI fused bar).",
+           "vs_dense_x = our_ms / same-GPU dense floor; "
+           "vs_tsai_x = vs_dense_x / TSAI_x_dense (TSAI fused/dense from their published table — not our_ms/79).",
            "",
            "| impl | cap | d | run | fwd ms | bwd ms | fwd+bwd ms | vs_dense_x | vs_tsai_x | TSAI x dense | "
            "peak GiB | peak/1.43 | extra GiB | max CE diff | grad rel | dh rel | deterministic_bwd | "
-           "mtp_table_share | fold builds | atomic_scatter_ms |",
-           "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+           "mtp_table_share | fold builds |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         if "error" in r:
             out.append(f"| {r['arm']} | {r.get('softcap') or '-'} | {r['d']} | {r['run']} | error: {r['error'][:80]} "
-                       "||||||||||||||||")
+                       "|||||||||||||||")
             continue
-        t = TSAI.get("tsai_fused_bf16" if r["arm"].startswith("kas_") else r["arm"])
-        td = TSAI["dense_cached"][0 if r["d"] == 768 else 1] if r["d"] in (768, 4096) else None
-        tr = (t[0 if r["d"] == 768 else 1] / td) if (t and td) else None
+        tr = TSAI_X_DENSE.get(r["d"])
         out.append(
             f"| {r['arm']} | {r.get('softcap') or '-'} | {r['d']} | {r['run']} | {r['fwd_ms']:.1f} | "
             f"{r['bwd_ms']:.1f} | {r['ms']:.1f} | {fmt(r.get('vs_dense_x'), '.3f')} | "
@@ -499,10 +474,10 @@ def markdown(rows, e, args):
             f"{fmt(r.get('peak_vs_tsai_gib'), '.2f')} | {r['extra_GiB']:.2f} | "
             f"{fmt(r.get('ce_diff'), '.1e')} | {fmt(r.get('grad_rel'), '.1e')} | {fmt(r.get('dh_rel'), '.1e')} | "
             f"{r.get('deterministic_bwd') or '-'} | {r.get('mtp_table_share') or '-'} | "
-            f"{r.get('fold_builds', '-')} | {fmt(r.get('atomic_scatter_ms'), '.1f')} |"
+            f"{r.get('fold_builds', '-')} |"
         )
-    out += ["", "TSAI target (their GPU): fused bf16 = 79 ms @ d768 / 100 ms @ d4096 (vs dense 126/458), "
-            "peak 1.43 GiB at d 4096. Beat vs_tsai_x < 1.0 on the same GPU; do not invent ms."]
+    out += ["", "TSAI published (their GPU): fused 79/100 ms, dense 126/458 → TSAI x dense ≈ 0.627 / 0.218; "
+            "peak 1.43 GiB @ d4096. vs_tsai_x < 1 means our same-GPU x-dense beats that ratio. Do not invent ms."]
     if any(r["arm"] in MTP_ARMS for r in rows):
         out += ["", f"MTP arms: main + {MTP_DEPTHS} MTP heads, loss = sum of the 4 mean CEs; their vs_dense_x is against "
                 "dense_mtp3 and their CE diff / grad rel against the fp32 gather head over the same 4 (h, y) pairs."]
@@ -517,8 +492,6 @@ def main():
                     help="default: every arm except the MTP ones; add them with "
                          "--arms fold_mtp3_shared,fold_mtp3_perhead,dense_mtp3 (or --mtp)")
     ap.add_argument("--mtp", action="store_true", help="also run the three MTP arms (K3, mtp_table_share)")
-    ap.add_argument("--v-chunk", type=int, default=8192,
-                    help="V-chunk size for fold_chunk_v arm (Admin peak experiment)")
     ap.add_argument("--iters", type=int, default=20)
     ap.add_argument("--warmup", type=int, default=5)
     ap.add_argument("--runs", type=int, default=2)
