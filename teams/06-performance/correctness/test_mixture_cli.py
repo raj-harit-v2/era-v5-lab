@@ -74,7 +74,7 @@ def test_shape_override_drops_bounds(tmp_path, capsys):
     assert "bounds" not in yaml.safe_load((tmp_path / "work" / "config.yaml").read_text())
 
 
-def format_pieces(doc, seq_len, lengths, bos=130725, eos=130822):
+def format_pieces(doc, seq_len, lengths, bos=130822, eos=130822):
     """#890's piece rule for one stored doc (tokens end with EOS), written from Team 5's note (section 2)."""
     doc = [int(t) for t in doc]
     return [{"input_ids": [bos if s == 0 else doc[s - 1]] + doc[s:s + seq_len][:-1],

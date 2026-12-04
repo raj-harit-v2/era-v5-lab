@@ -93,7 +93,8 @@ for step in range(steps):
 ```
 
 - One row is several pieces end to end; a piece is a window of at most L targets of one document. Its first input
-  is BOS (130725) at a document start, else the token before the window; EOS is the document's last target
+  is the start token (`bos_id`; EOS 130822 in production, TSAI's 3 Dec rule) at a document start, else the token
+  before the window; EOS is the document's last target
   (byte length 0). The rest of a row is padding: input PAD, target -100, bytes 0, doc_id 0, pos_id 0.
 - Pass the data-parallel rank and world, not the global rank: every GPU of one model replica gets the same rows.
   The rows of a batch must divide by the world size.

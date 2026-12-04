@@ -43,7 +43,7 @@ EOS_ID = 130822
 PACKING = {"pool": 16, "always_on": {"min_windows": 64, "max_windows": 256, "span_batches": [2, 8],
                                     "max_wait_batches": 2}}
 RUNTIME = {"snapshot_every": 64, "max_open_shards": 256, "resume_check_batches": 2, "index_cache_dir": None}
-SPECIALS = {"tokenizer_sha256": P1536_SHA256, "eos_id": EOS_ID, "bos_id": 130725, "pad_id": 130726}
+SPECIALS = {"tokenizer_sha256": P1536_SHA256, "eos_id": EOS_ID, "bos_id": EOS_ID, "pad_id": 130726}
 LANES = {"code": 0.4, "code-adjacent": 0.1, "english": 0.3, "math": 0.1, "science": 0.1}
 SPLIT = [("hi", "ind-hi-fw2 ind-hi-hplt ind-hi-sangraha-s", 5.0), ("ta", "ind-ta-sangraha-v", 3.0),
          ("ml", "no shard", 0.0)]
@@ -941,6 +941,52 @@ def test_repo_config_files_parse():
     m, info = mixture_config.read_sources_file(cfg["sources_file"], configs)
     assert len(m) == 38 and len(set(m.values())) == 14 and info["name"] == "approved_inputs.json"
     assert (configs / cfg["byte_table"]).is_file()
+
+
+def test_production_start_token_is_eos():
+    """TSAI, 3 Dec rule: every document starts with one EOS (130822); its final EOS is a scored target. The key
+    stays `bos_id` (it names the first input of a doc), its production value is the EOS id."""
+    configs = Path(ml.__file__).resolve().parents[2] / "configs" / "mixture"
+    cfg = yaml.safe_load((configs / "stage1_placeholder.yaml").read_text())
+    assert cfg["shards"]["bos_id"] == cfg["shards"]["eos_id"] == EOS_ID
+
+
+def test_every_doc_starts_with_eos_and_its_final_eos_is_scored(tmp_path):
+    """With bos_id = EOS: the first input of each doc is EOS, its last target is EOS, and EOS counts 0 bytes."""
+    c = Corpus(tmp_path / "c", rng=Fixed([5, 16, 17, 30]))
+    cfg = c.config(rows=4, seq_len=16)
+    assert cfg["shards"]["bos_id"] == cfg["shards"]["eos_id"] == EOS_ID
+    loader = ml.MixtureLoader(cfg)
+    assert loader.bos == loader.eos == EOS_ID
+    starts = ends = 0
+    for n in range(6):
+        batch = loader.global_batch(n)
+        check_pieces(c, batch, loader, n)
+        layout = loader.layout(n)
+        for j in range(len(layout.length)):
+            doc = c.docs[loader.packs[int(layout.pack[j])]][int(layout.doc[j])]
+            r, col, off, m = (int(v[j]) for v in (layout.row, layout.col, layout.off, layout.length))
+            if off == 0:
+                starts += 1
+                assert batch[r, 0, col].item() == EOS_ID                      # first input of the doc
+            if off + m == len(doc):
+                ends += 1
+                assert batch[r, 1, col + m - 1].item() == EOS_ID              # final EOS is a target
+                assert batch[r, 2, col + m - 1].item() == 0                   # and counts 0 bytes
+    assert starts and ends
+
+
+def test_a_resume_from_the_old_start_token_is_refused(corpus):
+    """A state saved with the old bos_id (130725) is refused by a loader with bos_id = EOS: bos_id is in
+    config_sha256, so the change is caught, not accepted silently."""
+    old = corpus.config()
+    old["shards"]["bos_id"] = 130725
+    new = corpus.config()
+    assert new["shards"]["bos_id"] == EOS_ID
+    st = _state_at(old, 3)
+    with pytest.raises(ValueError, match=r"config differs from this loader's.*bos_id"):
+        ml.MixtureLoader(new).load_state_dict(st)
+    ml.MixtureLoader(new).load_state_dict(_state_at(new, 3))                 # the same config resumes
 
 
 def test_index_cache_gives_the_same_batches_and_rechecks_changed_shards(corpus, tmp_path_factory):

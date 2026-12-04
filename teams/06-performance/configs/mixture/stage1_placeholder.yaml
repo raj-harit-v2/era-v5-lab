@@ -7,7 +7,7 @@ shards:
   split: train
   tokenizer_sha256: e6b93a93a60520d7b1af2e9242485f443b5596a1e116b8f8798d83bbad25a64b   # p1536
   eos_id: 130822
-  bos_id: 130725                     # p1536 BOS (Team 5, #890): first input of each doc
+  bos_id: 130822                     # first input of each doc: EOS (TSAI 3 Dec rule; old p1536 BOS was 130725)
   pad_id: 130726                     # p1536 pad: input on padding positions
   verify: full                       # size | full (full also hashes every .bin; once per shard with index_cache_dir)
   missing: error                     # error | renormalise (renormalise only for partial sample sets; logged)
