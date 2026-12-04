@@ -51,7 +51,7 @@ Each file's docstring says what it does; the run JSON format is `REQUIRED` in `p
 
 ## Status
 
-- **Gate 1 done:** harness, correctness framework and pairs, metrics, report, and the A100 baseline
+- **Gate 1 done:** harness, correctness framework and pairs, metrics, report, and the datacenter-GPU baseline
   ([`results/baseline_v0.md`](results/baseline_v0.md): 42.9 ms per step, 95,400 tokens/s, MFU 7.6%, commit
   `f1ed7f2`), with the five slowest parts ([`results/slowest5_v0.md`](results/slowest5_v0.md)).
 - **Week 2:** see [`results/README.md`](results/README.md) (repeat check on other hosts, speed v1, head + loss).
@@ -112,12 +112,12 @@ Exit codes: 0 ok, 1 run JSON incomplete, 2 a part outside the 5% rule, 3 out of 
 are cached in `~/.cache/era-perf/` (`data.dir`); bench's traces and checkpoints too (`ERA_PERF_CACHE` moves those).
 Offline: `data.tokenizer_path=<path>` (tests: `BRAHMIC_TOKENIZER_PATH`).
 
-**Batch size.** `run.batch_size` is 16 in `base.yaml`; use 8 on a T4 / P100 / V100. `configs/batch32.yaml` is the
-same model at B=32 (A100 / L4 / H100), LR unchanged. `run.dtype: bf16` on a GPU
+**Batch size.** `run.batch_size` is 16 in `base.yaml`; use 8 on a smaller-memory GPU. `configs/batch32.yaml` is the
+same model at B=32 (a larger-memory GPU), LR unchanged. `run.dtype: bf16` on a GPU
 without native bf16 runs fp16 + GradScaler.
 
 **A good smoke run:** reconstruction error below 1e-3, loss starting near ln(131072) = 11.78 and falling, p10 / p90
-within a few % of the median, all weights finite. Reference (A100-SXM4-40GB, bf16, B=16, commit `f1ed7f2`):
+within a few % of the median, all weights finite. Reference (datacenter GPU, bf16, B=16, commit `f1ed7f2`):
 46.2 ms/step, 88,700 tokens/s, 6.5 GB peak. Smoke numbers are not the baseline: those come from bench.
 
 **The 5% rule.** Two runs of the same code, GPU and config are compared part by part (the step, every part at

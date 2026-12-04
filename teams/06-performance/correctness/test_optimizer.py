@@ -606,7 +606,7 @@ def _(device):
 
     def _run(impl, *init):
         # CPU-only: NS uses bf16 internally on CUDA (bmm vs mm accumulation differs
-        # ~4% on A100), already covered by test_batched_muon_matches_loop_on_cuda_bf16.
+        # ~4% on a datacenter GPU), already covered by test_batched_muon_matches_loop_on_cuda_bf16.
         # This pair tests fp32 math correctness of batched vs loop.
         params = [nn.Parameter(p.float().cpu().clone()) for p in init]
         opt = Muon(params, impl=impl, **kwargs)
