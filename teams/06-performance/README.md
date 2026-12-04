@@ -76,6 +76,17 @@ Every result that claims speed must report three rates (plus peak memory and bpb
 On synthetic data with no document mask, positions/s equals scored tokens/s. DR2 reference (cite only): 16,384
 positions per step; scored median about 6,751 per step.
 
+## 4k position cost (lab proxy, not the production number)
+
+`perfkit/position_cost.py` splits a sequence's model FLOPs into a linear part (grows with T) and an attention part (grows with T squared), using `perfkit.metrics.flops_per_token` (method `g6-v1`). Halving the positions from 4096 to 2048 on the lab proxy shape gives attention 0.25, linear 0.5, total about 0.4474. Test: `pytest -q correctness/test_position_cost.py` (CPU).
+
+Two caveats (TSAI's review of #1318):
+
+- 0.4474 is for the lab proxy shape. Do not quote it as the production number: a larger shape gives 0.4937.
+- `g6-v1` counts the quadratic attention term in every layer (`12 * n_layer * n_embd * T`). V5's hybrid layers do not all have it, so the formula overstates attention.
+
+The production shape is not final until the 5 Dec briefing. Rerun `python -m perfkit.position_cost` on that shape before quoting a number.
+
 ## How to run
 
 Every command runs from `teams/06-performance/` and reads `configs/base.yaml`; add `key=value` overrides for any of
