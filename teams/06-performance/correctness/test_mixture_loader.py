@@ -952,13 +952,17 @@ def test_production_start_token_is_eos():
 
 
 def test_every_doc_starts_with_eos_and_its_final_eos_is_scored(tmp_path):
-    """With bos_id = EOS: the first input of each doc is EOS, its last target is EOS, and EOS counts 0 bytes."""
+    """With bos_id = EOS: the first input of each doc is EOS, its last target is EOS, and EOS counts 0 bytes.
+
+    Admin (5 Dec): one 130822 per document, no more. The first document of a batch begins with exactly
+    one 130822, and a document is never preceded by two (no second start token on top of the shard)."""
     c = Corpus(tmp_path / "c", rng=Fixed([5, 16, 17, 30]))
     cfg = c.config(rows=4, seq_len=16)
     assert cfg["shards"]["bos_id"] == cfg["shards"]["eos_id"] == EOS_ID
     loader = ml.MixtureLoader(cfg)
     assert loader.bos == loader.eos == EOS_ID
     starts = ends = 0
+    first_batch_start = None
     for n in range(6):
         batch = loader.global_batch(n)
         check_pieces(c, batch, loader, n)
@@ -969,11 +973,28 @@ def test_every_doc_starts_with_eos_and_its_final_eos_is_scored(tmp_path):
             if off == 0:
                 starts += 1
                 assert batch[r, 0, col].item() == EOS_ID                      # first input of the doc
+                # Exactly one start token for this document: the next input in the piece is not a second 130822.
+                if m >= 2:
+                    assert batch[r, 0, col + 1].item() != EOS_ID, (
+                        "document begins with two 130822 start tokens")
+                # A document is never preceded by two 130822 inputs on the same row.
+                if col >= 2:
+                    assert not (batch[r, 0, col - 2].item() == EOS_ID
+                                and batch[r, 0, col - 1].item() == EOS_ID), (
+                        "document is preceded by two 130822")
+                if first_batch_start is None and n == 0:
+                    first_batch_start = (r, col, m)
             if off + m == len(doc):
                 ends += 1
                 assert batch[r, 1, col + m - 1].item() == EOS_ID              # final EOS is a target
                 assert batch[r, 2, col + m - 1].item() == 0                   # and counts 0 bytes
     assert starts and ends
+    assert first_batch_start is not None
+    r0, col0, m0 = first_batch_start
+    batch0 = loader.global_batch(0)
+    assert batch0[r0, 0, col0].item() == EOS_ID
+    if m0 >= 2:
+        assert batch0[r0, 0, col0 + 1].item() != EOS_ID                      # first doc of batch: exactly one
 
 
 def test_a_resume_from_the_old_start_token_is_refused(corpus):
